@@ -364,6 +364,20 @@
                         </div>
                     </div>
 
+                    <!-- Post-Match Case 4 Mode -->
+                    <div class="space-y-1.5 pt-2 border-t border-zinc-800">
+                        <label class="block text-xs font-medium text-zinc-300">رفتار پس از بازی (Rematch / Switch Game):</label>
+                        <select id="lobby-post-match-mode" class="w-full bg-zinc-800 border border-zinc-700 rounded-lg p-2 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
+                            <option value="auto_accept" selected>قبول خودکار درخواست بازی مجدد / تغییر بازی</option>
+                            <option value="auto_decline">رد خودکار درخواست‌ها</option>
+                            <option value="manual">دستی (کنترل از جدول ربات‌ها)</option>
+                            <option value="off">غیرفعال</option>
+                        </select>
+                        <p class="text-[11px] text-emerald-400/90 bg-emerald-950/30 p-2 rounded border border-emerald-800/30">
+                            💡 برای تست ریمچ و رقابت (Case 4)، حتماً یک اکانت واقعی (مثل <b>akbari</b> یا <b>Niliii22</b>) انتخاب کنید و تیک خروج خودکار را نزنید.
+                        </p>
+                    </div>
+
                     <!-- Auto Exit Toggle -->
                     <div class="flex items-center justify-between pt-2 border-t border-zinc-800 text-xs">
                         <span class="text-zinc-400">خروج خودکار پس از پایان بازی:</span>
@@ -1418,9 +1432,27 @@
                         <td class="p-3 text-zinc-500 text-[11px]">${b.started_at}</td>
                         <td class="p-3 text-center">
                             ${isRunning ? `
-                                <button onclick="stopBot('${b.bot_id}')" class="bg-rose-600/80 hover:bg-rose-600 text-white px-2.5 py-1 rounded text-[11px] transition">
-                                    توقف
-                                </button>
+                                <div class="flex flex-wrap items-center justify-center gap-1">
+                                    ${(b.post_match && b.post_match.eligible_persona && b.post_match.last_game_id) ? `
+                                        <button onclick="triggerPostMatch('${b.bot_id}', 'request_rematch')" class="bg-emerald-600/80 hover:bg-emerald-600 text-white px-2 py-1 rounded text-[10px] transition" title="ارسال درخواست بازی مجدد">
+                                            Rematch
+                                        </button>
+                                        <button onclick="triggerPostMatch('${b.bot_id}', 'request_switch_game', 'Chess')" class="bg-amber-600/80 hover:bg-amber-600 text-white px-2 py-1 rounded text-[10px] transition" title="پیشنهاد تغییر بازی به شطرنج">
+                                            Switch
+                                        </button>
+                                        ${b.post_match.pending_offer ? `
+                                            <button onclick="triggerPostMatch('${b.bot_id}', '${b.post_match.pending_offer.kind === 'switch_game' ? 'accept_switch_game' : 'accept_rematch'}')" class="bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded text-[10px] transition">
+                                                Accept
+                                            </button>
+                                            <button onclick="triggerPostMatch('${b.bot_id}', '${b.post_match.pending_offer.kind === 'switch_game' ? 'decline_switch_game' : 'decline_rematch'}')" class="bg-zinc-700 hover:bg-zinc-600 text-white px-2 py-1 rounded text-[10px] transition">
+                                                Decline
+                                            </button>
+                                        ` : ''}
+                                    ` : ''}
+                                    <button onclick="stopBot('${b.bot_id}')" class="bg-rose-600/80 hover:bg-rose-600 text-white px-2.5 py-1 rounded text-[11px] transition">
+                                        توقف
+                                    </button>
+                                </div>
                             ` : `<span class="text-zinc-600">-</span>`}
                         </td>
                     </tr>
@@ -1431,11 +1463,30 @@
         // ---------------------------------------------------------------------
         // BOT ACTIONS
         // ---------------------------------------------------------------------
+        async function triggerPostMatch(botId, action, targetGame = null, openLobby = false) {
+            try {
+                const res = await fetch(`/api/bots/${encodeURIComponent(botId)}/post-match`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action, target_game_type: targetGame, open_lobby: openLobby })
+                });
+                const d = await res.json().catch(() => ({}));
+                if (!res.ok || d.ok === false) {
+                    throw new Error(d.error || d.detail || `خطای سرور: ${res.status}`);
+                }
+                showToast(`عملیات ${action} برای ${botId} ارسال شد`, 'success');
+                fetchSystemStatus();
+            } catch (err) {
+                showToast("خطا در عملیات پس از بازی: " + err.message, 'error');
+            }
+        }
+
         async function launchLobbyBot() {
             const gameType = document.getElementById('lobby-game-select').value;
             const persona = document.getElementById('lobby-persona-select').value;
             const mode = document.querySelector('input[name="lobby-mode"]:checked').value;
             const autoExit = document.getElementById('lobby-auto-exit').checked;
+            const postMatchMode = document.getElementById('lobby-post-match-mode')?.value || 'auto_accept';
 
             try {
                 if (mode === 'create') {
@@ -1446,7 +1497,7 @@
                     const res = await fetch('/api/bots/lobby/create', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ game_type: gameType, lobby_name: name, count, password, persona_spec: persona })
+                        body: JSON.stringify({ game_type: gameType, lobby_name: name, count, password, persona_spec: persona, post_match_mode: postMatchMode })
                     });
                     if (!res.ok) {
                         const err = await res.json().catch(() => ({}));
@@ -1460,7 +1511,7 @@
                     const res = await fetch('/api/bots/lobby/start', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ game_type: gameType, persona_spec: persona, target_lobby_id: targetId, auto_exit: autoExit, count: count })
+                        body: JSON.stringify({ game_type: gameType, persona_spec: persona, target_lobby_id: targetId, auto_exit: autoExit, count: count, post_match_mode: postMatchMode })
                     });
                     if (!res.ok) {
                         const err = await res.json().catch(() => ({}));

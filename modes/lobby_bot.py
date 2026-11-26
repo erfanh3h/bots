@@ -40,6 +40,7 @@ if __package__ is None or __package__ == "":
     from bots.games.base_game import BaseGameLogic
     from bots.games import get_game_logic
     from bots.modes.game_session import GameSession
+    from bots.modes.post_match_client import PostMatchSocialClient
 else:
     from ..config import (
         SERVER_WS_URL,
@@ -51,6 +52,7 @@ else:
     from ..games.base_game import BaseGameLogic
     from ..games import get_game_logic
     from .game_session import GameSession
+    from .post_match_client import PostMatchSocialClient
 
 
 class LobbyBot:
@@ -66,6 +68,10 @@ class LobbyBot:
         auto_exit_after_match: bool = True,
         level: int = 1,
         auto_start_when_full: bool = False,
+        post_match_mode: str = "auto_accept",
+        auto_request_rematch: bool = False,
+        auto_switch_game: Optional[str] = None,
+        auto_switch_open_lobby: bool = False,
     ):
         self.level = max(1, min(3, level))
         if isinstance(game_logic_or_type, str):
@@ -81,6 +87,10 @@ class LobbyBot:
         self.bot_name = str(token_claims.get("username", f"ربات {self.game_logic.game_type}"))
         self.auto_exit_after_match = auto_exit_after_match
         self.auto_start_when_full = auto_start_when_full
+        self.post_match_mode = str(post_match_mode or "auto_accept").lower()
+        self.auto_request_rematch = bool(auto_request_rematch)
+        self.auto_switch_game = str(auto_switch_game).strip() if auto_switch_game else None
+        self.auto_switch_open_lobby = bool(auto_switch_open_lobby)
 
         self.target_lobby_id: Optional[str] = None
         self.on_exit_callback: Optional[Callable] = None
@@ -95,6 +105,14 @@ class LobbyBot:
         self.behavior = HumanBehavior()
         self.lobby_sio = socketio.AsyncClient()
         self.active_session: Optional[GameSession] = None
+        self.post_match_client = PostMatchSocialClient(
+            token=self.token,
+            my_user_id=self.my_user_id,
+            bot_label=f"{self.game_logic.game_type} LobbyBot:{self.bot_name}",
+            post_match_mode=self.post_match_mode,
+            on_rematch_accepted=self._on_rematch_accepted,
+            on_switch_game_accepted=self._on_switch_game_accepted,
+        )
 
         self._setup_lobby_handlers()
 
@@ -265,18 +283,42 @@ class LobbyBot:
             self.active_lobby_id = None
             self.active_game_id = None
             self.is_ready = False
+            self._start_sent = False
             print(f"[{self.game_logic.game_type} LobbyBot] Match finished! Final Winner: Player {winner}")
-            if self.on_exit_callback:
+
+            finish_payload = getattr(self.active_session, "last_finish_payload", None) or {}
+            pm = finish_payload.get("post_match") if isinstance(finish_payload, dict) else {}
+            if not isinstance(pm, dict):
+                pm = {}
+            self.post_match_client.last_game_id = game_id
+            self.post_match_client.last_post_match_info = pm
+
+            pm_eligible = bool(pm.get("eligible", False)) and self.post_match_client.is_eligible_persona
+            if pm_eligible and self.post_match_mode != "off":
+                if self.auto_request_rematch:
+                    asyncio.create_task(self._delayed_post_match_request("rematch", game_id))
+                elif self.auto_switch_game:
+                    asyncio.create_task(self._delayed_post_match_request("switch_game", game_id))
+
+            should_exit = self.auto_exit_after_match and not (
+                pm_eligible and self.post_match_mode != "off" and (self.auto_request_rematch or self.auto_switch_game)
+            )
+            if self.on_exit_callback and should_exit:
                 try:
                     res = self.on_exit_callback()
                     if asyncio.iscoroutine(res):
                         asyncio.create_task(res)
                 except Exception:
                     pass
-            if self.auto_exit_after_match:
+            if should_exit:
                 print(f"[{self.game_logic.game_type} LobbyBot] Exiting bot process.")
                 asyncio.create_task(self._shutdown_and_exit())
 
+        if self.active_session:
+            try:
+                await self.active_session.disconnect()
+            except Exception:
+                pass
         self.active_session = GameSession(
             game_id=game_id,
             token=self.token,
@@ -285,7 +327,59 @@ class LobbyBot:
             my_user_id=self.my_user_id,
             on_finished_callback=on_game_finished,
         )
+        self.active_session.bot_phone = self.bot_phone
         await self.active_session.start()
+
+    async def _delayed_post_match_request(self, kind: str, game_id: str):
+        await asyncio.sleep(2.0)
+        if not self.is_running:
+            return
+        if kind == "rematch":
+            await self.post_match_client.request_rematch(game_id)
+        elif kind == "switch_game" and self.auto_switch_game:
+            await self.post_match_client.request_switch_game(
+                self.auto_switch_game,
+                game_id=game_id,
+                open_lobby=self.auto_switch_open_lobby,
+            )
+
+    async def _on_rematch_accepted(self, payload: dict):
+        new_gid = str(payload.get("new_game_id", payload.get("game_id", ""))).strip()
+        gt = str(payload.get("game_type", self.game_logic.game_type)).strip() or self.game_logic.game_type
+        if not new_gid:
+            return
+        print(f"[{self.game_logic.game_type} LobbyBot] Starting Rematch GameSession: {new_gid} ({gt})")
+        self.game_logic = get_game_logic(gt, level=self.level)
+        self.post_match_client.bot_label = f"{self.game_logic.game_type} LobbyBot:{self.bot_name}"
+        self.active_game_id = new_gid
+        await self._start_game_session(new_gid)
+
+    async def _on_switch_game_accepted(self, payload: dict):
+        mode = str(payload.get("mode", "direct")).strip()
+        gt = str(payload.get("game_type", self.game_logic.game_type)).strip() or self.game_logic.game_type
+        self.game_logic = get_game_logic(gt, level=self.level)
+        self.post_match_client.bot_label = f"{self.game_logic.game_type} LobbyBot:{self.bot_name}"
+
+        if mode == "lobby":
+            lid = str(payload.get("lobby_id", "")).strip()
+            lpwd = str(payload.get("lobby_password", "")).strip()
+            creator_id = str(payload.get("creator_id", "")).strip()
+            if not lid:
+                return
+            self.is_host = (creator_id == self.my_user_id)
+            self.auto_start_when_full = self.is_host
+            self._start_sent = False
+            self.active_lobby_id = None
+            print(f"[{gt} LobbyBot] SwitchGame accepted (lobby mode). Joining lobby '{lid}' (host={self.is_host})...")
+            await self.join_specific_lobby(lid, lpwd)
+            return
+
+        new_gid = str(payload.get("new_game_id", payload.get("game_id", ""))).strip()
+        if not new_gid:
+            return
+        print(f"[{gt} LobbyBot] Starting SwitchGame direct GameSession: {new_gid} ({gt})")
+        self.active_game_id = new_gid
+        await self._start_game_session(new_gid)
 
     async def _shutdown_and_exit(self):
         await asyncio.sleep(0.5)
@@ -294,9 +388,19 @@ class LobbyBot:
                 await self.lobby_sio.disconnect()
             except Exception:
                 pass
+        if self.post_match_client:
+            try:
+                await self.post_match_client.disconnect()
+            except Exception:
+                pass
         if self.active_session:
             try:
                 await self.active_session.disconnect()
+            except Exception:
+                pass
+        if self.post_match_client:
+            try:
+                await self.post_match_client.disconnect()
             except Exception:
                 pass
         self.is_running = False
@@ -321,6 +425,11 @@ class LobbyBot:
         if self.lobby_sio and self.lobby_sio.connected:
             try:
                 await self.lobby_sio.disconnect()
+            except Exception:
+                pass
+        if self.post_match_client:
+            try:
+                await self.post_match_client.disconnect()
             except Exception:
                 pass
 
@@ -360,6 +469,10 @@ class LobbyBot:
 
         print(f"[LobbyBot] Connected! Listening for {self.game_logic.game_type} rooms...")
         print("[LobbyBot] -> Create a room in-game, and I will auto-join, ready up, and play!\n")
+        self.post_match_client.my_user_id = self.my_user_id
+        self.post_match_client.bot_label = f"{self.game_logic.game_type} LobbyBot:{self.bot_name}"
+        if self.post_match_mode != "off":
+            await self.post_match_client.connect()
         try:
             while self.is_running:
                 await asyncio.sleep(0.5)

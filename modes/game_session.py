@@ -85,6 +85,7 @@ class GameSession:
         self._simultaneous_task: Optional[asyncio.Task] = None
 
         self.is_active = False
+        self.last_finish_payload: Optional[dict] = None
 
     async def start(self):
 
@@ -474,10 +475,19 @@ class GameSession:
         elif cmd_id in ("FinishGame", "GameFinished"):
 
             winner = payload.get("Winner", 0) if isinstance(payload, dict) else payload
+            self.last_finish_payload = payload if isinstance(payload, dict) else {"Winner": winner}
 
             print("\n" + "=" * 55)
 
             print(f" [GameSession] Match Concluded! Final Winner: Player {winner}")
+            pm = self.last_finish_payload.get("post_match")
+            if isinstance(pm, dict) and pm.get("eligible"):
+                print(
+                    f" [GameSession] PostMatch: opp={pm.get('opponent_username')} ({pm.get('opponent_user_id')}) | "
+                    f"H2H={pm.get('my_wins', 0)}-{pm.get('opp_wins', 0)} (draws={pm.get('draws', 0)}, "
+                    f"total={pm.get('total_matches', 0)}, arch_rival={pm.get('is_arch_rival', False)}) | "
+                    f"friend={pm.get('friend_status', 'none')}"
+                )
 
             print("=" * 55 + "\n")
 

@@ -45,6 +45,10 @@ class InvitationActions:
         """Retrieve full public card for any player (stats, clan, cosmetics, presence)."""
         return self.client.get(f"/social/profile/{target_user_id.strip()}")
 
+    def get_rivalry(self, opponent_user_id: str) -> Tuple[bool, int, Any]:
+        """Retrieve head-to-head rivalry and friend status against an opponent."""
+        return self.client.get(f"/social/rivalry/{opponent_user_id.strip()}")
+
     def customize_profile(
         self,
         avatar: Optional[int] = None,

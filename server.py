@@ -64,6 +64,10 @@ class LobbyStartRequest(BaseModel):
     target_lobby_id: Optional[str] = None
     auto_exit: bool = False
     count: int = 1  # Number of bots to launch (e.g. 1 to 3 for multiplayer games)
+    post_match_mode: str = "auto_accept"  # auto_accept | auto_decline | manual | off
+    auto_request_rematch: bool = False
+    auto_switch_game: Optional[str] = None
+    auto_switch_open_lobby: bool = False
 
 
 class LobbyCreateRequest(BaseModel):
@@ -72,6 +76,16 @@ class LobbyCreateRequest(BaseModel):
     count: int = 2
     password: str = ""
     persona_spec: Optional[str] = None
+    post_match_mode: str = "auto_accept"
+    auto_request_rematch: bool = False
+    auto_switch_game: Optional[str] = None
+    auto_switch_open_lobby: bool = False
+
+
+class PostMatchActionRequest(BaseModel):
+    action: str  # request_rematch | accept_rematch | decline_rematch | cancel_rematch | request_switch_game | accept_switch_game | decline_switch_game | cancel_switch_game | leave
+    target_game_type: Optional[str] = None
+    open_lobby: bool = False
 
 
 class RankStartRequest(BaseModel):
@@ -219,6 +233,10 @@ async def start_lobby_bot(req: LobbyStartRequest):
             target_lobby_id=req.target_lobby_id,
             auto_exit=req.auto_exit,
             count=max(1, min(10, req.count)),
+            post_match_mode=req.post_match_mode,
+            auto_request_rematch=req.auto_request_rematch,
+            auto_switch_game=req.auto_switch_game,
+            auto_switch_open_lobby=req.auto_switch_open_lobby,
         )
         first_dict = bots[0].to_dict()
         first_dict["bots"] = [b.to_dict() for b in bots]
@@ -237,6 +255,10 @@ async def create_lobby_room(req: LobbyCreateRequest):
             count=req.count,
             password=req.password,
             persona_spec=req.persona_spec,
+            post_match_mode=req.post_match_mode,
+            auto_request_rematch=req.auto_request_rematch,
+            auto_switch_game=req.auto_switch_game,
+            auto_switch_open_lobby=req.auto_switch_open_lobby,
         )
         return m_bot.to_dict()
     except Exception as e:
@@ -357,6 +379,19 @@ async def stop_bot(bot_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="Bot not found")
     return {"status": "ok", "bot_id": bot_id, "action": "stopped"}
+
+
+@app.post("/api/bots/{bot_id}/post-match", summary="Trigger Post-Match Rematch / Switch-Game Action on Bot (Case 4)")
+async def bot_post_match_action(bot_id: str, req: PostMatchActionRequest):
+    res = await manager.bot_post_match_action(
+        bot_id=bot_id,
+        action=req.action,
+        target_game_type=req.target_game_type,
+        open_lobby=req.open_lobby,
+    )
+    if not res.get("ok") and res.get("error") == "Bot not found":
+        raise HTTPException(status_code=404, detail="Bot not found")
+    return res
 
 
 @app.post("/api/bots/stop-all", summary="Stop All Active Bots")

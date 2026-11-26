@@ -90,6 +90,17 @@ class ManagedBot:
         self.logs: List[Dict[str, Any]] = []
 
     def to_dict(self) -> Dict[str, Any]:
+        pm_info = None
+        pmc = getattr(self.instance, "post_match_client", None)
+        if pmc is not None:
+            pm_info = {
+                "eligible_persona": pmc.is_eligible_persona,
+                "mode": pmc.post_match_mode,
+                "social_connected": pmc.is_connected,
+                "last_game_id": pmc.last_game_id,
+                "pending_offer": pmc.pending_offer,
+                "last_post_match": pmc.last_post_match_info,
+            }
         return {
             "bot_id": self.bot_id,
             "bot_type": self.bot_type,
@@ -107,6 +118,7 @@ class ManagedBot:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "log_count": len(self.logs),
+            "post_match": pm_info,
         }
 
 
@@ -341,6 +353,10 @@ class BotManager:
         target_lobby_id: Optional[str] = None,
         auto_exit: bool = False,
         count: int = 1,
+        post_match_mode: str = "auto_accept",
+        auto_request_rematch: bool = False,
+        auto_switch_game: Optional[str] = None,
+        auto_switch_open_lobby: bool = False,
     ) -> List[ManagedBot]:
         """Starts one or more LobbyBot instances listening for rooms or targeting a specific room."""
         count = max(1, min(10, count))
@@ -366,6 +382,10 @@ class BotManager:
                 game_logic_or_type=game_type,
                 token=token,
                 auto_exit_after_match=auto_exit,
+                post_match_mode=post_match_mode,
+                auto_request_rematch=auto_request_rematch,
+                auto_switch_game=auto_switch_game,
+                auto_switch_open_lobby=auto_switch_open_lobby,
             )
             bot_instance.my_user_id = str(persona.get("_id", BOT_USER_ID))
             bot_instance.bot_phone = str(persona.get("phone", BOT_PHONE))
@@ -429,6 +449,10 @@ class BotManager:
         count: int = 2,
         password: str = "",
         persona_spec: Optional[str | Dict] = None,
+        post_match_mode: str = "auto_accept",
+        auto_request_rematch: bool = False,
+        auto_switch_game: Optional[str] = None,
+        auto_switch_open_lobby: bool = False,
     ) -> ManagedBot:
         """Starts a LobbyBot and immediately creates a new room with host privileges."""
         self.counter += 1
@@ -450,6 +474,10 @@ class BotManager:
             game_logic_or_type=game_type,
             token=token,
             auto_exit_after_match=False,
+            post_match_mode=post_match_mode,
+            auto_request_rematch=auto_request_rematch,
+            auto_switch_game=auto_switch_game,
+            auto_switch_open_lobby=auto_switch_open_lobby,
         )
         bot_instance.my_user_id = str(persona.get("_id", BOT_USER_ID))
         bot_instance.bot_phone = str(persona.get("phone", BOT_PHONE))
@@ -1041,6 +1069,52 @@ class BotManager:
             return self.bots[bot_id].logs
         return []
 
+    async def bot_post_match_action(
+        self,
+        bot_id: str,
+        action: str,
+        target_game_type: Optional[str] = None,
+        open_lobby: bool = False,
+    ) -> Dict[str, Any]:
+        """Triggers a Case 4 post-match action (rematch / switch game / leave) on an active bot."""
+        if bot_id not in self.bots:
+            return {"ok": False, "error": "Bot not found"}
+        m_bot = self.bots[bot_id]
+        pmc = getattr(m_bot.instance, "post_match_client", None)
+        if pmc is None:
+            return {"ok": False, "error": "Bot does not support post-match social actions"}
+        if not pmc.is_eligible_persona:
+            return {
+                "ok": False,
+                "error": "Bot is using default bot persona (3goBRU). Launch with a real user persona (e.g. 'akbari') to test Case 4.",
+            }
+
+        act = str(action or "").strip().lower()
+        if act == "request_rematch":
+            ok = await pmc.request_rematch()
+        elif act == "accept_rematch":
+            ok = await pmc.respond_rematch(action="accept")
+        elif act == "decline_rematch":
+            ok = await pmc.respond_rematch(action="decline")
+        elif act == "cancel_rematch":
+            ok = await pmc.respond_rematch(action="cancel")
+        elif act == "request_switch_game":
+            if not target_game_type:
+                return {"ok": False, "error": "target_game_type is required for request_switch_game"}
+            ok = await pmc.request_switch_game(target_game_type, open_lobby=open_lobby)
+        elif act == "accept_switch_game":
+            ok = await pmc.respond_switch_game(action="accept")
+        elif act == "decline_switch_game":
+            ok = await pmc.respond_switch_game(action="decline")
+        elif act == "cancel_switch_game":
+            ok = await pmc.respond_switch_game(action="cancel")
+        elif act == "leave":
+            ok = await pmc.leave_post_match()
+        else:
+            return {"ok": False, "error": f"Unknown post-match action: {action}"}
+
+        return {"ok": ok, "bot_id": bot_id, "action": act, "last_game_id": pmc.last_game_id}
+
     # -------------------------------------------------------------------------
     # Live Lobby Room Scanner
     # -------------------------------------------------------------------------
@@ -1170,6 +1244,12 @@ class BotManager:
                 ok, st, data = bot.notifications.list_notifications()
             else:
                 return {"error": f"Unknown notification action: {action}"}
+        elif category == "rivalry":
+            if action == "get_summary":
+                opp_uid = params.get("opponent_user_id", "")
+                ok, st, data = bot.invitations.get_rivalry(opp_uid)
+            else:
+                return {"error": f"Unknown rivalry action: {action}"}
         else:
             return {"error": f"Unknown category: {category}"}
 
